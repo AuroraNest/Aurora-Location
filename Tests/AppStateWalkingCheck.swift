@@ -59,22 +59,34 @@ struct PlacesSnapshot {
 }
 
 @MainActor enum LocalDeviceTunnel {
+    enum Kind { case location, proxy }
     static var lastFailureDetails = "startTunnel: NEVPNErrorDomain code=1."
     static var isConnected = false
     static var startCount = 0
     static var stopCount = 0
     static var failStart = false
     static var stopSucceeds = true
-    static func start() async throws {
+    static var proxyConnected = false
+    static func isConnected(_ kind: Kind) -> Bool { kind == .proxy ? proxyConnected : isConnected }
+    static func readConnection(_ kind: Kind) async -> Bool { isConnected(kind) }
+    static func start(_ kind: Kind = .location) async throws {
+        if kind == .proxy { proxyConnected = true; return }
         startCount += 1
         if failStart { throw AuroraLocationError.localTunnelFailed }
         isConnected = true
     }
-    static func stop() async -> Bool {
+    static func stop(_ kind: Kind = .location) async -> Bool {
+        if kind == .proxy { proxyConnected = false; return true }
         stopCount += 1
         if stopSucceeds { isConnected = false }
         return stopSucceeds
     }
+}
+
+@MainActor enum IntegratedProxy {
+    static func start() async throws { try await LocalDeviceTunnel.start(.proxy) }
+    static func refreshSubscription(_ url: String) async throws {}
+    static func probeInternet() async -> Bool { true }
 }
 
 @MainActor enum LocationEngine {
@@ -131,8 +143,15 @@ enum UIDevice {
 
     @MainActor static func main() async throws {
         let savedMode = UserDefaults.standard.object(forKey: ConnectionMode.storageKey)
+        let savedRecovery = UserDefaults.standard.object(forKey: "needsLocationRecovery")
         UserDefaults.standard.removeObject(forKey: ConnectionMode.storageKey)
-        defer { UserDefaults.standard.set(savedMode, forKey: ConnectionMode.storageKey) }
+        UserDefaults.standard.removeObject(forKey: "needsLocationRecovery")
+        defer {
+            UserDefaults.standard.set(savedMode, forKey: ConnectionMode.storageKey)
+            UserDefaults.standard.set(savedRecovery, forKey: "needsLocationRecovery")
+        }
+        assert(ConnectionMode.saved == .local)
+        UserDefaults.standard.set(ConnectionMode.existing.rawValue, forKey: ConnectionMode.storageKey)
         try await automaticCellularCheck()
         let state = AppState()
         await state.checkConnection()
@@ -262,9 +281,42 @@ enum UIDevice {
         assert(LocalDeviceTunnel.startCount == beforeSwitch && state.isSimulating && !state.isOutdoorMode)
         await state.execute(.clear)
         print("PASS: outdoor Wi-Fi guard, local-only startup/reuse/clear/failure, safe mode switch and unchanged default transport")
+        await integratedModesCheck()
         try await externalModeCheck()
         assert(ShadowrocketTunnel.snapshotCount == 0, "Disabled diagnostics must skip relay snapshots")
         print("PASS: diagnostics off skips relay snapshots across connection and location flows")
+    }
+
+    @MainActor static func integratedModesCheck() async {
+        let origin = Coordinate.timesSquare
+        let state = AppState()
+        let openedURLs = UIApplication.shared.openedURLs.count
+        let relayStarts = ShadowrocketTunnel.startCount
+        NetworkStatus.hasWiFiAddress = true
+
+        state.connectionMode = .local
+        await state.execute(.set(origin))
+        assert(state.isSimulating && LocalDeviceTunnel.isConnected && !LocalDeviceTunnel.proxyConnected)
+        assert(state.appliedCoordinate == origin && state.needsLocationRecovery)
+        state.select(Coordinate(latitude: 40.75, longitude: -73.98))
+        assert(state.appliedCoordinate == origin && state.appliedCoordinate != state.selected)
+        let relaunchedState = AppState()
+        assert(relaunchedState.needsLocationRecovery && relaunchedState.appliedCoordinate == nil)
+        await state.execute(.clear)
+        assert(!state.isSimulating && !LocalDeviceTunnel.isConnected && LocationEngine.commands.last == .clear)
+        assert(!state.needsLocationRecovery && state.appliedCoordinate == nil)
+
+        state.connectionMode = .integratedProxy
+        await state.execute(.set(origin))
+        assert(state.isSimulating && LocalDeviceTunnel.proxyConnected && !LocalDeviceTunnel.isConnected)
+        await state.setIntegratedProxyConnected(true)
+        assert(state.developerHandshake == true && state.proxyInternetReachable == true)
+        await state.execute(.clear)
+        assert(!state.isSimulating && LocalDeviceTunnel.proxyConnected && LocationEngine.commands.last == .clear)
+        await state.setIntegratedProxyConnected(false)
+        assert(!LocalDeviceTunnel.proxyConnected)
+        assert(UIApplication.shared.openedURLs.count == openedURLs && ShadowrocketTunnel.startCount == relayStarts)
+        print("PASS: integrated modes set and clear over Wi-Fi without opening a second app, and proxy remains connected after clear")
     }
 
     @MainActor static func externalModeCheck() async throws {

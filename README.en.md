@@ -2,30 +2,91 @@
 
 [中文](README.md)
 
-Aurora Location is a location-changing tool for your personal iPhone. Its SwiftUI and MapKit interface selects a coordinate, then uses Apple DVT `LocationSimulation` to request a simulated or restored real location. It does not modify third-party apps, provide detection evasion, or target App Store distribution.
+Aurora Location simulates the system location on a personal iPhone. Pick a fixed point on the map or follow a planned walking route. The app sends location commands through Apple Remote Pairing and DVT `LocationSimulation`.
 
-The project implements an on-device iOS 27 `Remote Pairing` flow and establishes its developer connection through an existing single-VPN Shadowrocket setup. User physical-device feedback confirms successful simulated location with Aurora Location + Shadowrocket single VPN, and both the system pairing list and saved App pairing record have been confirmed. That does not establish every scenario: the complete set/change-point/clear matrix, Apple Maps rechecks, foreground/background retention, and new cellular connection remain physical-device acceptance work in the [test plan](docs/TEST_PLAN.md).
+## Quick start on Wi-Fi
 
-## Features
+1. Install Aurora Location on an iPhone with **Developer Mode** enabled, join Wi-Fi, and complete [first-time pairing](#first-time-pairing).
+2. Tap the connection control at the top left of the map and pick a mode. The app takes you straight back to the map. New installations default to **Location only**, and updates preserve the saved mode.
+3. Tap a point, search for a place, or use `#` to enter coordinates. Tap **Start simulation (开始模拟定位)**. If iOS prompts you to add the built-in VPN profile, allow it.
+4. To change the simulated location, select another point and tap **Apply selected location (应用选中位置)**. The map distinguishes the applied point from the pending selection. To finish, tap **Restore real location (恢复真实定位)** on the location card. You can also send the restore command from Settings after reopening the app.
 
-- On-device iOS 27 Remote Pairing wizard, six-digit PIN, cancellation, and protected local pairing record.
-- Map tap and long-press selection, search, reverse geocoding, and manual coordinates.
-- Local favorites and up to 20 deduplicated recent locations.
-- Strict `auroralocation` URL Scheme validation, Chinese error messages, and redacted diagnostics.
-- Export of a device-generated local WireGuard peer and Shadowrocket routing module.
-- An optional native IKEv2 Personal VPN coexistence experiment. Cellular location support remains unverified.
+| Goal | Mode | What you need |
+| --- | --- | --- |
+| Simulate location only | **Location only (仅定位)** | The built-in tunnel handles only the developer peer at `10.7.0.1/32`. Normal traffic stays direct. |
+| Keep Shadowrocket as your regular proxy | **Use with Shadowrocket (小火箭共存)** | Keep Shadowrocket connected with the [local WireGuard rule](#use-with-shadowrocket). |
+| Simulate location and proxy traffic in Aurora Location | **Location + proxy (定位 + 代理)** | Use a build with the embedded proxy and a complete HTTPS Clash YAML subscription or an existing compatible configuration. Starting simulation also connects the proxy. |
 
-`Last operation` means only that the App-side command completed. It does not report the current system simulation state. Every launch begins in an unknown state; verify with Apple Maps or the app under test.
+Use **Connection settings & troubleshooting (连接设置与排查)** for subscriptions, developer handshakes, and manual proxy control. To switch modes during a simulation, restore your real location first.
 
-## Requirements
+### First-time pairing
 
-- macOS and Xcode. The app deployment target is iOS 18.0. Xcode 26.6 with iPhoneOS SDK 26.5 is a recorded build reference, not a minimum-version promise.
-- An iPhone with Developer Mode enabled. The current first on-device Remote Pairing implementation requires iOS 27.
-- A usable Apple Developer signing identity and provisioning. Xcode must have prepared the device and made DDI services available.
-- Shadowrocket that can import a local WireGuard peer and module within the existing single-VPN configuration. Version 2.2.92 (3445) is a recorded compatibility reference, not a minimum-version promise. A second VPN app is unnecessary.
-- An arm64 physical device. Native static libraries have no Simulator slice.
+1. Prepare the iPhone in Xcode. The current on-device pairing workflow requires iOS 27, Developer Mode, and Wi-Fi.
+2. In **Aurora Location → Settings**, tap **Start pairing (开始配对)** and allow local network access and notifications when prompted.
+3. In iOS, go to **Settings → Privacy & Security → Developer Mode → Pair with Host**. Select Aurora Location. Enter the iPhone passcode, followed by the six-digit PIN displayed by the app or notification.
+4. Return to Aurora Location and confirm that the pairing record was saved. To check the connection, open **Connection settings & troubleshooting** and run **Check developer service (检测开发者服务)**.
 
-## Source and build
+Pairing waits for about three minutes. If the phone does not list Aurora Location, check Wi-Fi, the local network permission, and whether the app is still waiting for pairing.
+
+### Use with Shadowrocket
+
+Keep Shadowrocket connected and select **Use with Shadowrocket** if the local peer and module are already configured. For one-time setup:
+
+1. From the top-left control, open **Connection settings & troubleshooting → Advanced & fallback (高级与备用)** and copy the Shadowrocket connection configuration.
+2. Import the WireGuard node from the clipboard into Shadowrocket and name it **`AuroraLocal`** exactly.
+3. Copy the local routing module from the same screen, import it into Shadowrocket, and enable it. Keep your everyday node and **Configuration** routing mode, then reconnect Shadowrocket.
+
+```ini
+[Rule]
+IP-CIDR,10.7.0.1/32,AuroraLocal,no-resolve
+```
+
+The rule routes the developer peer to `AuroraLocal` and leaves existing routing policies in charge of other traffic. The exported configuration contains a device-local WireGuard private key. Import it on the same iPhone. The clipboard copy expires after two minutes. [Shadowrocket setup and validation](docs/SHADOWROCKET.md)
+
+### Built-in proxy
+
+If there is no usable configuration, choose **Location + proxy**, enter a complete HTTPS Clash YAML subscription URL, and tap **Sync and use (同步并使用)**. The first connection can also import a compatible configuration from the standalone Aurora VPN app. **Connection settings & troubleshooting → Manage subscription (管理订阅)** refreshes the configuration for the next connection.
+
+iOS enables one VPN of this Packet Tunnel type at a time. Starting an Aurora tunnel switches the active VPN. Choose **Use with Shadowrocket** if you want it to remain your active VPN on Wi-Fi. [Apple Network Extension documentation](https://developer.apple.com/documentation/networkextension/netunnelprovidermanager)
+
+Restoring real location ends the simulation session. The built-in proxy can stay connected until you tap **Disconnect built-in proxy (断开内置代理)** in connection settings. If it fails to connect, the error dialog offers **Change location mode (换一种定位方式)**.
+
+## Cellular use
+
+With a saved pairing record, choose **Location only**, **Location + proxy**, or **External Aurora VPN (外部 Aurora VPN)** under **Advanced & fallback**. Select your target and tap **Start simulation**. On first use, tap **Install the companion shortcut (安装配套快捷指令)**, import **Aurora 蜂窝助手 2** with that name, then tap **Installed, start (已安装, 开始自动修改)**.
+
+The shortcut prepares the VPN while network access is available, briefly turns cellular data off to establish the location session, then turns it back on. The app also attempts recovery after cancellation or failure. If it offers **Restore cellular (恢复蜂窝)**, tap it before retrying. If the app has already closed, cellular data can also be restored from Control Center.
+
+Starting a new Shadowrocket location session on cellular remains unverified. There are successful records for cellular positioning with external Aurora VPN and for retaining its session when switching from Wi-Fi to cellular. [Cellular test records](docs/TEST_PLAN.md)
+
+## Walking and Shortcuts
+
+In **Walk (步行)**, select the start and destination, then plan a route. MapKit handles routing first, with FOSSGIS / OSRM as a fallback. Choose a speed and start walking. Pausing holds the current position, arrival holds the destination, and ending the walk sends the restore command.
+
+Apple Shortcuts can use **URL → Open URLs**:
+
+```text
+auroralocation://set?lat=40.7580&lon=-73.9855
+auroralocation://clear
+```
+
+`set` accepts finite coordinates with latitude from -90 to 90 and longitude from -180 to 180. These commands use the same pairing and connection checks as in-app actions.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Developer connection fails | Verify the mode and Wi-Fi, then run **Check developer service**. With Shadowrocket, check the node name, enabled module, and active VPN. |
+| The port responds but the handshake fails | Check Developer Mode, the pairing record, and device preparation in Xcode. |
+| The subscription synced but sites still fail | Run the proxy egress check. The active node and routing rules determine external reachability. |
+| The observed location differs from the target | Verify the system reading in Apple Maps or in the app's authorized location monitor. Recheck after extended backgrounding or termination. |
+| Restore fails or the location state is uncertain | Reconnect the selected transport and retry **Settings → Restore real location**. |
+
+**Device verification** on November 23, 2026 used version 0.1.0 (4) on a paired iPhone 17 Pro Max over Wi-Fi. Both **Location only** and **Use with Shadowrocket** completed the developer handshake, applied a demo point, and accepted the restore command. In both modes iOS reported a simulated source and 0 m to target. First-use permissions, end-to-end embedded proxy behavior, and extended background operation are separate acceptance cases. [Test plan](docs/TEST_PLAN.md)
+
+## Build from source
+
+Use macOS, Xcode, Apple Developer signing, and an arm64 iPhone. The deployment target is iOS 18.0. The on-device pairing flow was verified on iOS 27. The bundled native libraries target physical devices.
 
 ```sh
 git clone https://github.com/AuroraNest/Aurora-Location.git
@@ -33,149 +94,18 @@ cd Aurora-Location
 sh scripts/check.sh
 ```
 
-`scripts/check.sh` runs URL/coordinate and local-storage model checks, an FFI-session stub check, and plist lint. It is not a device-protocol or simulated-location acceptance test.
+Open `AuroraLocation.xcodeproj` and select the `AuroraLocation` scheme. Set your own team and bundle IDs for the app and `LocalTunnel`, with the extension ID formed by adding `.LocalTunnel` to the app ID. Enable the Packet Tunnel capability and the Personal VPN capability declared by the app. Connect and unlock the device, select it in Xcode, and run.
 
-Open `AuroraLocation.xcodeproj` in Xcode and select the `AuroraLocation` scheme. Under `Signing & Capabilities`, select your own Developer Team, use `Automatically manage signing`, and change to your own unique Bundle ID. Signing must include the Personal VPN capability; a wildcard profile cannot support the new experiment. The repository includes no Team ID, signing certificate, or provisioning profile. To keep a local Team selection in configuration, create an untracked `Signing.xcconfig`; the existing configuration includes it optionally.
-
-For an unsigned device build:
+A standard Xcode build supports **Location only**, **Use with Shadowrocket**, and optional **External Aurora VPN**. The [integrated build script](scripts/build-integrated-release.sh) targets the private signing environment for this project and needs the sibling `Aurora-VPN` checkout at `59ab33c`, the matching `Hako.xcframework`, and App Group provisioning.
 
 ```sh
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
-  -project AuroraLocation.xcodeproj -scheme AuroraLocation \
-  -configuration Debug -destination 'generic/platform=iOS' \
-  -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
+sh scripts/build-integrated-release.sh /absolute/path/to/new-output-directory
 ```
 
-Then connect and unlock the device, enable Developer Mode, and Run from Xcode with that device selected. A signed build, install, or launch proves only the installation path. It does not prove that `set` or `clear` changed system location.
+For native rebuilding and provenance, see [idevice](Vendor/idevice/SOURCE.md) and the [local WireGuard relay](Vendor/emproxy/README.md).
 
-## Configure the local Shadowrocket WireGuard peer
+## Data and licensing
 
-The configuration uses keys generated by the app for the current device. Do not write it manually, reuse it, or share it with another device.
+Pairing records, WireGuard keys, favorites, and recent places are stored locally. Map and search features use Apple services. Fallback walking directions send the route endpoints to FOSSGIS. You can export redacted diagnostics from Settings. Keep pairing files and subscription URLs private.
 
-1. In Aurora Location, open Settings and tap `复制小火箭连接配置` (Copy Shadowrocket connection configuration).
-2. In Shadowrocket, import the WireGuard node from the clipboard. Set its actual name or remark to **`AuroraLocal`**. The module refers to this name, including its case.
-3. Return to Aurora Location Settings, tap `复制本机分流模块` (Copy local routing module), then import and enable it from the Shadowrocket clipboard:
-
-```ini
-#!name=Aurora Local
-#!desc=Local developer connection only
-[Rule]
-IP-CIDR,10.7.0.1/32,AuroraLocal,no-resolve
-```
-
-4. Keep the daily proxy node as the default policy. The module sends only `10.7.0.1/32` to `AuroraLocal` and should not take ordinary traffic. Reconnect the Shadowrocket system VPN after enabling the module. Do not overwrite an existing subscription or change `skip-proxy`, `tun-excluded-routes`, or `compatibility-mode` by default.
-5. Return to the app and tap `重新检测` (Recheck). A TCP-ready result only means that the port is reachable; it is not new proof of Remote Pairing or DVT success.
-
-The exported peer uses local endpoint `127.0.0.1:51820`, client address `10.7.0.10/24`, and `AllowedIPs = 10.7.0.1/32`. The native responder accepts only authenticated IPv4 TCP traffic to that reserved address on dynamic ports. Dynamic ports are required, so do not restrict routing to initial port `49152`.
-
-The app keeps the exported connection configuration only in the local clipboard for two minutes. It includes this device's WireGuard private key. It excludes the Apple pairing record, but must still never be uploaded to subscriptions, Git, logs, or chat.
-
-## First Remote Pairing
-
-1. Confirm Shadowrocket is connected, Developer Mode is enabled, and Xcode has prepared the device.
-2. Connect the iPhone to Wi-Fi. Initial Bonjour pairing requires Wi-Fi.
-3. In Aurora Location Settings, tap `开始配对` (Start pairing), grant Local Network and notification permissions, and keep the app foregrounded.
-4. Open system `Settings > Privacy & Security > Developer Mode > Pair with Host`, then select Aurora Location.
-5. Enter the device passcode first, then the six-digit PIN shown in the app or local notification.
-6. Return to the app, confirm that a pairing record is saved, then tap `重新检测` (Recheck).
-
-Pairing waits for about three minutes. iOS grants only limited execution time when the app backgrounds. After cancellation, timeout, or an incorrect PIN, return to the app and retry. Never copy the PIN into diagnostics or external services. After pairing, the app does not preemptively reject `set`/`clear` just because it cannot read a Wi-Fi interface address; success still depends on the live handshake.
-
-## Set and clear location
-
-Choose a map point by tap or long press, search, or enter coordinates. Tap `开启模拟定位` (Start simulated location), then check the result in Apple Maps. Tap the fixed bottom `恢复真实定位` (Restore real location) button and check Apple Maps again.
-
-The first `set` starts the local responder and creates a DVT session. While that session is retained, later `set` and `clear` calls reuse it rather than reconnecting every time. `clear` closes the DVT session and responder. When no in-memory session exists, the `clear` implementation creates a new connection to send the restore request. A failed operation releases both resources; the next operation reconnects.
-
-This describes implementation behavior, not device acceptance. The reconnect path for `clear` after an app restart exists but still needs physical-device verification. If a network failure prevents `clear` from completing, location state is unknown.
-
-## Simulated walking
-
-Use the separate `模拟步行` (Simulated walking) tab and choose endpoints in separate sheets. MapKit is tried first; service/no-route failures automatically use the FOSSGIS OpenStreetMap walking service. Both require network access; failures never fall back to straight lines. Preview the route, choose a speed (default 4.5 km/h, range 1...8), and start.
-
-The fallback sends selected endpoints to FOSSGIS, which logs requests. The UI includes service/privacy information, OpenStreetMap attribution and a map correction link. It uses the dedicated foot engine, at most one request per second, no bulk queries, and at most 100 m endpoint snapping. This public service has no availability guarantee; review its [usage policy](https://routing.openstreetmap.de/about.html) and consider hosting or a commercial provider before large-scale distribution.
-
-Pause holds the current point, resume continues from there, and arrival holds the endpoint until End sends clear. Fixed-location buttons and URL set cannot overwrite an active walk. Updates run approximately every second and publish progress only after a successful command. Failures or walking execution gaps longer than 8 seconds interrupt without jumping ahead; system location is then unknown. This does not resolve cellular connectivity or guarantee execution after iOS suspension.
-
-## Cellular connection experiment
-
-Settings > `蜂窝连接实验` opens a separate native IKEv2 page. It requires a real IKEv2 server, verified Remote ID, username and password; a Shadowrocket subscription or ordinary proxy node is insufficient. The system asks permission when saving the first configuration. Passwords stay in the local Keychain. The app does not connect automatically and can disconnect or remove its own configuration.
-
-[Apple documents](https://developer.apple.com/documentation/networkextension/netunnelprovidermanager) coexistence between a Personal VPN and one enterprise VPN. This experiment has not established that the combination resolves cellular developer-service restrictions. Verify Shadowrocket internet access, Remote Pairing/DVT, set/clear and retention separately. A connected VPN is not evidence of successful location simulation.
-
-Location, walking and IKEv2 now share one app, with connection management on its own settings page. The project keeps the VPN-enabled `com.auroraleelabs.AuroraLocation.IKEv2Lab` identifier and displays `Aurora Location`. Updating the old connection experiment app preserves its VPN configuration and Keychain password. There is no separate connection-only build.
-
-The old main app has a different Bundle ID, so pairing, favorites, history and local tunnel keys do not migrate automatically. Preserve and verify `Pairing`, `Places` and `Tunnel` under `Library/Application Support` during migration; do not regenerate keys for the existing Shadowrocket peer. Confirm system location permissions separately for the combined app. Keep the old app until verification, and do not rely on URL routing while both register `auroralocation`. Use your own unique Bundle ID when signing independently.
-
-## Shortcuts and URL Scheme
-
-In Apple Shortcuts, create a `URL` action and pass it to `Open URLs`:
-
-```text
-auroralocation://set?lat=40.7580&lon=-73.9855
-auroralocation://clear
-```
-
-`set` accepts only finite `lat` and `lon`: latitude from -90 to 90 and longitude from -180 to 180. Duplicate, missing, or extra parameters, fragments, userinfo, ports, invalid paths/schemes, `NaN`, and `Infinity` are rejected. URLs and UI controls share pairing and network gates. While simulating, the app resends the applied coordinate every 4 seconds without following unapplied map selections, writing history, or triggering haptics. Clear or a maintenance failure stops these writes; there is no unlimited reconnect loop. There are no App Intents.
-
-## Troubleshooting
-
-| Symptom | Check first |
-| --- | --- |
-| Aurora Location is absent from Pair with Host | iOS version, Developer Mode, Wi-Fi, Local Network permission, and that the app remains foregrounded. |
-| PIN is absent or pairing times out | Notification permission, the system Pair with Host flow, and that passcode then PIN were entered in order. Cancel and start pairing again. |
-| Recheck reports an unreachable port | Confirm Shadowrocket is connected as the system VPN, the local WireGuard peer is imported, and the module is enabled. |
-| Port is reachable but handshake fails | Confirm the node is actually named `AuroraLocal`, the module refers to that name, then inspect Shadowrocket routing/connection records for the local address. TCP-ready does not prove a service response. |
-| WireGuard has counters but DVT fails | Counters only show local data-plane receipt, authentication, or reflection. Check Developer Mode and Xcode device preparation/DDI. |
-| Map does not change after set/clear | Do not rely on Last operation. Verify with Apple Maps, check Shadowrocket and the developer connection, and treat a failure as unknown state. |
-| Location restores after backgrounding or lock | Enable background location monitoring in Settings and grant Always authorization. Periodic writes support the current session and stop on clear. On 2026-09-11, the user confirmed the target persisted with Wi-Fi after unplugging the phone and locking it for at least 2 minutes. Longer retention still needs validation. No background audio is used. |
-
-## Privacy and security
-
-- Pairing records and WireGuard keys live in Application Support with Complete Data Protection, owner-only directory permissions, and backup exclusion.
-- PINs are not logged. Redacted diagnostics contain only version, pairing-present state, network/service state, responder counters, and fixed error codes.
-- Favorites and history are local only. There are no app accounts, analytics or cloud sync. Optional IKEv2 uses the user's chosen VPN server and credentials.
-- Background monitoring does not save or upload observed coordinates. Debug builds keep only the latest 40 authorization, lifecycle, and command-status events locally, without coordinates or pairing data.
-- MapKit search, maps, and reverse geocoding use Apple services, so those features are not fully offline.
-- Connection configuration and pairing records are sensitive. Deleting the app or its data can remove local credentials, requiring new pairing and peer export.
-
-## Limits and acceptance boundary
-
-- Simulated location is not promised to persist indefinitely in the background. iOS may restore real location after suspending or terminating the app.
-- Physical-device tests on 2026-09-11 still failed to open a cellular-only session with a socket unexpected EOF; changing the location after switching from Wi-Fi to cellular also failed. Cellular support remains unresolved. New sessions on Wi-Fi without internet, clear after restart, and behavior in all target apps remain unverified.
-- User physical-device feedback confirms single-VPN simulated location, but the full set/change-point/clear, Apple Maps, restart, foreground/background, and cellular acceptance matrix remains incomplete.
-- The app does not download or mount DDI. If developer services fail, prepare the device again in Xcode.
-- There is no joystick, GPX, multi-waypoint editing, app account, cloud sync, detection evasion, custom VPN protocol engine, or Simulator DVT.
-
-Use unchecked entries in [docs/TEST_PLAN.md](docs/TEST_PLAN.md) as the actual acceptance checklist. [docs/SHADOWROCKET.md](docs/SHADOWROCKET.md) records the single-VPN evidence and limits.
-
-## Rebuild third-party native libraries
-
-The repository includes matching arm64 iOS static libraries and C headers. Do not replace one artifact: `idevice.h` and `libidevice_ffi.a` must come from the same build.
-
-Rebuilding `Vendor/idevice` requires Git, Xcode/iPhoneOS SDK, Rust 1.93.1 with the `aarch64-apple-ios` target, and upstream repository plus Cargo registry access:
-
-```sh
-scripts/build-idevice.sh
-```
-
-The script pins the upstream commit, lock file, and patch; restores source in an isolated build checkout; builds with `--locked`; and checks exported symbols. Set `IDEVICE_BUILD_DIR` only to a disposable checkout. The script resets that directory.
-
-Rebuilding the local WireGuard responder also requires Rust 1.93.1, the iOS target, and its pinned `Cargo.lock`:
-
-```sh
-cargo test --locked --manifest-path Vendor/emproxy/Cargo.toml
-scripts/build-emproxy.sh
-```
-
-These commands validate native components. They do not replace physical-device Remote Pairing or location acceptance. See [Vendor/idevice/SOURCE.md](Vendor/idevice/SOURCE.md), [Vendor/emproxy/README.md](Vendor/emproxy/README.md), and [third-party notices](THIRD_PARTY_NOTICES.md).
-
-## License and documentation
-
-- [Architecture](docs/ARCHITECTURE.md)
-- [Test and device acceptance](docs/TEST_PLAN.md)
-- [Shadowrocket single-VPN notes](docs/SHADOWROCKET.md)
-- [Technical and license research](docs/RESEARCH.md)
-- [Third-party notices](THIRD_PARTY_NOTICES.md)
-
-Aurora Location is derived in part from Locus and preserves the relevant [MIT License](LICENSE). The sources, locked versions, and licenses of `idevice` and Rust dependencies are documented under `Vendor/` and in the third-party notices.
+[Architecture](docs/ARCHITECTURE.md) · [Development notes](docs/JOURNEY.md) · [Test plan](docs/TEST_PLAN.md) · [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

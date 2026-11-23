@@ -1,15 +1,26 @@
 import Foundation
 
 enum ConnectionMode: String, CaseIterable, Identifiable {
+    case local
+    case integratedProxy
     case existing
     case auroraVPN
 
     static let storageKey = "locationConnectionMode"
     static var saved: Self {
-        UserDefaults.standard.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .existing
+        UserDefaults.standard.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .local
     }
 
     var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .local: return "仅定位"
+        case .integratedProxy: return "定位 + 代理"
+        case .existing: return "小火箭共存"
+        case .auroraVPN: return "外部 Aurora VPN"
+        }
+    }
 }
 
 enum AuroraVPN {

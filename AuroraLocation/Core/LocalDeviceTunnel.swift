@@ -3,21 +3,34 @@ import NetworkExtension
 
 @MainActor
 enum LocalDeviceTunnel {
-    private static let providerBundleIdentifier = (Bundle.main.bundleIdentifier ?? "") + ".LocalTunnel"
-    private static let profileDescription = "Aurora Location Local Device Tunnel"
-    private static let statusTimeout = Duration.seconds(10)
-    private static var manager: NETunnelProviderManager?
-    private(set) static var lastFailureDetails = ""
+    enum Kind: Hashable {
+        case location, proxy
 
-    static var isConnected: Bool {
-        guard let manager else { return false }
-        return manager.connection.status == .connected
+        var providerBundleIdentifier: String {
+            (Bundle.main.bundleIdentifier ?? "") + (self == .location ? ".LocalTunnel" : ".AuroraProxy")
+        }
+
+        var profileDescription: String {
+            self == .location ? "Aurora Location Local Device Tunnel" : "Aurora Location Proxy"
+        }
     }
 
-    static func start() async throws {
+    private static let statusTimeout = Duration.seconds(10)
+    private static var managers: [Kind: NETunnelProviderManager] = [:]
+    private(set) static var lastFailureDetails = ""
+
+    static var isConnected: Bool { isConnected(.location) }
+    static func isConnected(_ kind: Kind) -> Bool { managers[kind]?.connection.status == .connected }
+
+    static func readConnection(_ kind: Kind) async -> Bool {
+        let manager = try? await loadOwnedManager(kind, createIfMissing: false)
+        return manager?.connection.status == .connected
+    }
+
+    static func start(_ kind: Kind = .location) async throws {
         lastFailureDetails = ""
         do {
-            try await startConfiguredTunnel()
+            try await startConfiguredTunnel(kind)
         } catch {
             lastFailureDetails = (error as? LocalDeviceTunnelError ?? systemError(error, stage: "configuration")).localizedDescription
             DiagnosticLog.event("local.start.failed \(lastFailureDetails)")
@@ -25,8 +38,10 @@ enum LocalDeviceTunnel {
         }
     }
 
-    private static func startConfiguredTunnel() async throws {
-        let manager = try await loadOwnedManager(createIfMissing: true)
+    private static func startConfiguredTunnel(_ kind: Kind) async throws {
+        let other: Kind = kind == .location ? .proxy : .location
+        guard await stop(other) else { throw LocalDeviceTunnelError.unavailable }
+        let manager = try await loadOwnedManager(kind, createIfMissing: true)
         DiagnosticLog.event("local.loaded status=\(manager.connection.status.rawValue)")
         if manager.connection.status == .connected { return }
 
@@ -56,12 +71,12 @@ enum LocalDeviceTunnel {
         }
     }
 
-    static func stop() async -> Bool {
+    static func stop(_ kind: Kind = .location) async -> Bool {
         let manager: NETunnelProviderManager
         do {
-            manager = try await loadOwnedManager(createIfMissing: false)
+            manager = try await loadOwnedManager(kind, createIfMissing: false)
         } catch LocalDeviceTunnelError.notConfigured {
-            self.manager = nil
+            managers[kind] = nil
             return true
         } catch {
             return false
@@ -72,14 +87,14 @@ enum LocalDeviceTunnel {
         return await waitForStatus(of: manager, until: { $0 == .disconnected || $0 == .invalid })
     }
 
-    private static func loadOwnedManager(createIfMissing: Bool) async throws -> NETunnelProviderManager {
+    private static func loadOwnedManager(_ kind: Kind, createIfMissing: Bool) async throws -> NETunnelProviderManager {
         let managers: [NETunnelProviderManager]
         do {
             managers = try await NETunnelProviderManager.loadAllFromPreferences()
         } catch {
             throw systemError(error, stage: "loadAllFromPreferences")
         }
-        let owned = managers.filter(isOwned)
+        let owned = managers.filter { isOwned($0, kind: kind) }
         guard owned.count <= 1 else { throw LocalDeviceTunnelError.unavailable }
         if let existing = owned.first {
             do {
@@ -87,7 +102,7 @@ enum LocalDeviceTunnel {
             } catch {
                 throw systemError(error, stage: "loadFromPreferences")
             }
-            guard isOwned(existing) else { throw LocalDeviceTunnelError.unavailable }
+            guard isOwned(existing, kind: kind) else { throw LocalDeviceTunnelError.unavailable }
             if createIfMissing, let configuration = existing.protocolConfiguration as? NETunnelProviderProtocol,
                !existing.isEnabled || existing.isOnDemandEnabled || !(existing.onDemandRules ?? []).isEmpty || configuration.serverAddress != "10.7.0.1" {
                 configuration.serverAddress = "10.7.0.1"
@@ -97,17 +112,17 @@ enum LocalDeviceTunnel {
                 try await existing.saveToPreferences()
                 try await existing.loadFromPreferences()
             }
-            manager = existing
+            Self.managers[kind] = existing
             return existing
         }
         guard createIfMissing else { throw LocalDeviceTunnelError.notConfigured }
 
         let created = NETunnelProviderManager()
         let configuration = NETunnelProviderProtocol()
-        configuration.providerBundleIdentifier = providerBundleIdentifier
+        configuration.providerBundleIdentifier = kind.providerBundleIdentifier
         configuration.serverAddress = "10.7.0.1"
         created.protocolConfiguration = configuration
-        created.localizedDescription = profileDescription
+        created.localizedDescription = kind.profileDescription
         created.isEnabled = true
         created.isOnDemandEnabled = false
         created.onDemandRules = []
@@ -117,16 +132,16 @@ enum LocalDeviceTunnel {
         } catch {
             throw systemError(error, stage: "save/load new configuration")
         }
-        guard isOwned(created) else { throw LocalDeviceTunnelError.unavailable }
-        manager = created
+        guard isOwned(created, kind: kind) else { throw LocalDeviceTunnelError.unavailable }
+        Self.managers[kind] = created
         return created
     }
 
-    private static func isOwned(_ manager: NETunnelProviderManager) -> Bool {
+    private static func isOwned(_ manager: NETunnelProviderManager, kind: Kind) -> Bool {
         guard let configuration = manager.protocolConfiguration as? NETunnelProviderProtocol else {
             return false
         }
-        return configuration.providerBundleIdentifier == providerBundleIdentifier
+        return configuration.providerBundleIdentifier == kind.providerBundleIdentifier
     }
 
     private static func isActive(_ status: NEVPNStatus) -> Bool {

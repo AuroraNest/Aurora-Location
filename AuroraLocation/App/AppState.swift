@@ -12,10 +12,20 @@ final class AppState: ObservableObject {
     @Published var recents: [SavedPlace] = []
     @Published var isBusy = false
     @Published var isSimulating = false
+    @Published private(set) var appliedCoordinate: Coordinate?
+    @Published private(set) var needsLocationRecovery = UserDefaults.standard.bool(forKey: "needsLocationRecovery") {
+        didSet { UserDefaults.standard.set(needsLocationRecovery, forKey: "needsLocationRecovery") }
+    }
     @Published var connectionMode = ConnectionMode.saved {
         didSet {
+            guard oldValue != connectionMode else { return }
             UserDefaults.standard.set(connectionMode.rawValue, forKey: ConnectionMode.storageKey)
             auroraVPNReady = false
+            tunnelStatus = "尚未检测"
+            developerStatus = "尚未检测"
+            relayStatus = "状态待核验"
+            developerHandshake = nil
+            proxyInternetReachable = nil
         }
     }
     @Published private(set) var isOutdoorMode = false
@@ -30,6 +40,9 @@ final class AppState: ObservableObject {
     @Published var wifiAvailable = false
     @Published var tunnelStatus = "尚未检测"
     @Published var developerStatus = "尚未检测"
+    @Published private(set) var developerHandshake: Bool?
+    @Published private(set) var proxyInternetReachable: Bool?
+    @Published private(set) var integratedProxyConnected = false
     @Published var relayStatus = "尚未运行" {
         didSet { locationMonitor.recordDebugEvent("relay=\(relayStatus)") }
     }
@@ -65,12 +78,13 @@ final class AppState: ObservableObject {
 
     func refresh() {
         locationMonitor.recordDebugEvent("refresh")
-        wifiAvailable = NetworkStatus.hasWiFiAddress
-        pairing.refresh()
-        if !isSimulating {
-            tunnelStatus = "尚未检测"
-            developerStatus = "尚未检测"
+        let hasWiFi = NetworkStatus.hasWiFiAddress
+        if wifiAvailable != hasWiFi {
+            developerHandshake = nil
+            proxyInternetReachable = nil
         }
+        wifiAvailable = hasWiFi
+        pairing.refresh()
         if !storageLoaded { loadPlaces() }
     }
 
@@ -203,7 +217,7 @@ final class AppState: ObservableObject {
             await requestCellular(.offline)
         case .offline:
             guard let coordinate = automaticCoordinate, isOutdoorPrepared,
-                  (connectionMode == .auroraVPN ? auroraVPNReady : LocalDeviceTunnel.isConnected),
+                  isPreparedTransportConnected,
                   !NetworkStatus.hasWiFiAddress else {
                 await failAutomaticOutdoor(.offline, message: "连接未保持就绪, 尚未发送定位指令.")
                 return
@@ -258,13 +272,17 @@ final class AppState: ObservableObject {
         errorMessage = nil
         DiagnosticLog.begin("outdoor-prepare")
         defer { isBusy = false }
-        if connectionMode == .auroraVPN {
+        if connectionMode == .auroraVPN || connectionMode == .integratedProxy {
             do {
-                try await connectAuroraVPN()
+                if connectionMode == .integratedProxy {
+                    try await IntegratedProxy.start()
+                } else {
+                    try await connectAuroraVPN()
+                }
                 isOutdoorPrepared = true
-                tunnelStatus = "Aurora VPN 已报告就绪"
+                tunnelStatus = "代理隧道已连接"
                 developerStatus = "请关闭蜂窝后继续, 尚未发送定位指令"
-                relayStatus = "Aurora VPN 连接由外部 App 保持"
+                relayStatus = sessionRelayStatus
                 lastErrorCode = "none"
             } catch {
                 isOutdoorPrepared = false
@@ -363,7 +381,9 @@ final class AppState: ObservableObject {
             try await prepareConnection()
             let path = try PairingStore.fileURL().path
             engineAttempted = true
+            if case .set = command, !needsLocationRecovery { needsLocationRecovery = true }
             try await LocationEngine.perform(command, pairingPath: path)
+            developerHandshake = true
             if DiagnosticLog.enabled {
                 let snapshot = await transportSnapshot()
                 DiagnosticLog.event("native.ok relay=\(snapshot)")
@@ -371,6 +391,7 @@ final class AppState: ObservableObject {
             lastErrorCode = "none"
             switch command {
             case .set(let coordinate):
+                appliedCoordinate = coordinate
                 isSimulating = true
                 // Connection setup can take seconds; walking starts only after the first set succeeds.
                 walkingSession = startingWalk.flatMap {
@@ -380,18 +401,19 @@ final class AppState: ObservableObject {
                 locationMonitor.setTarget(coordinate)
                 startMaintenance(coordinate, pairingPath: path)
                 developerStatus = "指令已完成, 会话已保留"
-                relayStatus = connectionMode == .auroraVPN ? "Aurora VPN 连接由外部 App 保持" : "中继运行中, 支持当前定位会话"
+                relayStatus = sessionRelayStatus
                 let name = selected == coordinate ? selectedName : coordinate.label
                 select(coordinate, name: name)
                 lastOperation = startingWalk == nil ? "最近操作: 已发送模拟定位指令" : "模拟步行中"
                 if isOutdoorMode {
                     lastOperation = "户外定位指令已发送, 确认位置后可恢复蜂窝"
-                    relayStatus = connectionMode == .auroraVPN ? "Aurora VPN 连接由外部 App 保持" : "AL 本机通道运行中"
                 }
                 var snapshot = PlacesSnapshot(favorites: favorites, recents: recents)
                 snapshot.record(SavedPlace(name: name, coordinate: coordinate))
                 savePlaces(snapshot)
             case .clear:
+                needsLocationRecovery = false
+                appliedCoordinate = nil
                 isSimulating = false
                 walkingSession = nil
                 locationMonitor.stop()
@@ -407,6 +429,8 @@ final class AppState: ObservableObject {
                 DiagnosticLog.event("operation.failed relay=\(snapshot)")
             }
             isSimulating = false
+            appliedCoordinate = nil
+            developerHandshake = false
             if let startingWalk { walkingSession = startingWalk }
             walkingSession?.interrupt()
             locationMonitor.stop()
@@ -436,6 +460,7 @@ final class AppState: ObservableObject {
         }
         isBusy = true
         isOutdoorMode = false
+        developerHandshake = nil
         DiagnosticLog.begin(precheck ? "check" : "check-native")
         DiagnosticLog.event("network wifiAddress=\(NetworkStatus.hasWiFiAddress) interfaces=\(NetworkStatus.interfaceSummary)")
         errorMessage = nil
@@ -444,6 +469,7 @@ final class AppState: ObservableObject {
             try await prepareConnection(precheck: precheck)
             engineAttempted = true
             try await LocationEngine.perform(nil, pairingPath: PairingStore.fileURL().path)
+            developerHandshake = true
             if DiagnosticLog.enabled {
                 let snapshot = await transportSnapshot()
                 DiagnosticLog.event("native.ok relay=\(snapshot)")
@@ -456,6 +482,7 @@ final class AppState: ObservableObject {
                 DiagnosticLog.event("native.failure relay=\(snapshot)")
             }
             developerStatus = "检测未完成"
+            developerHandshake = false
             if engineAttempted { developerStatus += " / " + (await LocationEngine.lastFailureDetails()) }
             report(error as? AuroraLocationError ?? .pairingInvalid)
         }
@@ -465,17 +492,21 @@ final class AppState: ObservableObject {
     }
 
     private func prepareConnection(precheck: Bool = true) async throws {
-        wifiAvailable = NetworkStatus.hasWiFiAddress
+        refresh()
         pairing.refresh()
         guard pairing.hasPairing else { showSetup = true; throw AuroraLocationError.pairingMissing }
         if connectionMode == .auroraVPN {
             if !isSimulating { try await connectAuroraVPN() }
             relayStatus = "Aurora VPN 连接由外部 App 保持"
-        } else if isOutdoorMode {
+        } else if connectionMode == .integratedProxy {
+            if !isSimulating { try await IntegratedProxy.start() }
+            integratedProxyConnected = true
+            relayStatus = sessionRelayStatus
+        } else if connectionMode == .local || isOutdoorMode {
             if isSimulating {
                 guard LocalDeviceTunnel.isConnected else { throw AuroraLocationError.tunnelUnavailable }
             } else {
-                guard !NetworkStatus.hasWiFiAddress else { throw AuroraLocationError.outdoorNetworkActive }
+                if isOutdoorMode, NetworkStatus.hasWiFiAddress { throw AuroraLocationError.outdoorNetworkActive }
                 _ = await ShadowrocketTunnel.stop()
                 do { try await LocalDeviceTunnel.start() }
                 catch { throw AuroraLocationError.localTunnelFailed }
@@ -525,7 +556,8 @@ final class AppState: ObservableObject {
 
     private func transportSnapshot() async -> String {
         if connectionMode == .auroraVPN { return "aurora-vpn ready=\(auroraVPNReady)" }
-        if isOutdoorMode { return "local connected=\(LocalDeviceTunnel.isConnected)" }
+        if connectionMode == .integratedProxy { return "integrated-proxy connected=\(LocalDeviceTunnel.isConnected(.proxy))" }
+        if connectionMode == .local || isOutdoorMode { return "local connected=\(LocalDeviceTunnel.isConnected)" }
         return await ShadowrocketTunnel.snapshot()
     }
 
@@ -537,8 +569,13 @@ final class AppState: ObservableObject {
             relayStatus = "Aurora VPN 连接由外部 App 保持"
             return
         }
+        if connectionMode == .integratedProxy {
+            isOutdoorPrepared = false
+            relayStatus = LocalDeviceTunnel.isConnected(.proxy) ? sessionRelayStatus : "内置代理未连接"
+            return
+        }
         relayStatus = await ShadowrocketTunnel.stop()
-        if isOutdoorMode {
+        if connectionMode == .local || isOutdoorMode {
             if await LocalDeviceTunnel.stop() {
                 isOutdoorPrepared = false
                 relayStatus = "AL 本机通道已关闭"
@@ -628,6 +665,8 @@ final class AppState: ObservableObject {
             walkingSession = nextStep
             stopMaintenance()
             isSimulating = false
+            appliedCoordinate = nil
+            developerHandshake = nil
             locationMonitor.stop()
             await LocationEngine.disconnect()
             await stopTransport()
@@ -638,7 +677,7 @@ final class AppState: ObservableObject {
             return false
         }
         do {
-            if isOutdoorMode, connectionMode == .existing, !LocalDeviceTunnel.isConnected {
+            if (connectionMode == .local || (isOutdoorMode && connectionMode == .existing)), !LocalDeviceTunnel.isConnected {
                 throw AuroraLocationError.tunnelUnavailable
             }
             let appliedCoordinate = nextStep?.coordinate ?? coordinate
@@ -647,6 +686,7 @@ final class AppState: ObservableObject {
                 let didArrive = walkingSession?.phase == .walking && nextStep.phase == .arrived
                 // Publish progress only after the device accepts the new coordinate.
                 walkingSession = nextStep
+                self.appliedCoordinate = appliedCoordinate
                 locationMonitor.moveTarget(to: appliedCoordinate)
                 if didArrive {
                     lastOperation = "已到达终点, 持续保持定位"
@@ -659,6 +699,8 @@ final class AppState: ObservableObject {
             // ponytail: stop on disconnect; add bounded reconnect after handshake recovery is validated.
             stopMaintenance()
             isSimulating = false
+            appliedCoordinate = nil
+            developerHandshake = false
             walkingSession?.interrupt()
             locationMonitor.stop()
             lastOperation = "定位保持中断, 状态未知"
@@ -781,15 +823,87 @@ final class AppState: ObservableObject {
         if error == .localTunnelFailed, !LocalDeviceTunnel.lastFailureDetails.isEmpty {
             errorMessage = error.localizedDescription + " " + LocalDeviceTunnel.lastFailureDetails
         }
-        if connectionMode == .auroraVPN, error == .tunnelUnavailable {
+        if error == .tunnelUnavailable, tunnelStatus.hasPrefix("本机端口可达") {
+            errorMessage = "本机端口已连通. " + developerStatus
+        } else if connectionMode == .auroraVPN, error == .tunnelUnavailable {
             errorMessage = "Aurora VPN 已报告就绪, 但 10.7.0.1 开发者端口不可达. 请检查 VPN 连接后重试."
+        }
+        if connectionMode == .local, error == .clearSimulationFailed {
+            errorMessage = "恢复指令未完成, 系统定位状态未知. 请检查本机定位连接后重试."
         }
         if connectionMode == .auroraVPN, error == .clearSimulationFailed {
             errorMessage = "恢复指令未完成. 系统定位状态未知, 请检查 Aurora VPN 连接后重试."
         }
         if connectionMode == .existing, isOutdoorMode,
            [.tunnelUnavailable, .tunnelStartFailed, .clearSimulationFailed].contains(error) {
-            errorMessage = "户外连接或定位指令未完成, 系统定位状态未知. 请按蜂窝修改的分步提示重试, 或恢复真实定位."
+            errorMessage = "蜂窝定位指令未完成, 系统定位状态未知. 请按蜂窝助手提示重试, 或恢复真实定位."
+        } else if connectionMode == .existing, !wifiAvailable,
+                  [.tunnelUnavailable, .tunnelStartFailed].contains(error) {
+            errorMessage = "蜂窝下未能通过小火箭建立开发者连接. 可以先在 Wi-Fi 建立会话, 或在连接页切换到 Aurora VPN 后使用蜂窝助手."
+        }
+    }
+
+    private var sessionRelayStatus: String {
+        if connectionMode == .integratedProxy { return "内置代理与定位共用隧道" }
+        if connectionMode == .auroraVPN { return "Aurora VPN 连接由外部 App 保持" }
+        if connectionMode == .local || isOutdoorMode { return "AL 本机通道运行中" }
+        return "中继运行中, 支持当前定位会话"
+    }
+
+    private var isPreparedTransportConnected: Bool {
+        switch connectionMode {
+        case .auroraVPN: return auroraVPNReady
+        case .integratedProxy: return LocalDeviceTunnel.isConnected(.proxy)
+        case .local, .existing: return LocalDeviceTunnel.isConnected
+        }
+    }
+
+    func refreshIntegratedSubscription(_ url: String) async -> Bool {
+        guard !isBusy, !isSimulating, !isOutdoorPrepared, !pairing.isBusy else { return false }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            try await IntegratedProxy.refreshSubscription(url)
+            return true
+        } catch {
+            report(error as? AuroraLocationError ?? .integratedProxySubscriptionFailed)
+            return false
+        }
+    }
+
+    func setIntegratedProxyConnected(_ connect: Bool) async {
+        guard !isBusy, !isOutdoorPrepared, !pairing.isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
+        errorMessage = nil
+        proxyInternetReachable = nil
+        if connect {
+            do {
+                if !isSimulating { try await IntegratedProxy.start() }
+                integratedProxyConnected = LocalDeviceTunnel.isConnected(.proxy)
+                guard integratedProxyConnected else { throw AuroraLocationError.localTunnelFailed }
+                relayStatus = sessionRelayStatus
+                proxyInternetReachable = await IntegratedProxy.probeInternet()
+            } catch {
+                integratedProxyConnected = false
+                report(error as? AuroraLocationError ?? .localTunnelFailed)
+            }
+        } else if isSimulating {
+            return
+        } else if await LocalDeviceTunnel.stop(.proxy) {
+            integratedProxyConnected = false
+            developerHandshake = nil
+            relayStatus = "内置代理已断开"
+        } else {
+            report(.localTunnelStopFailed)
+        }
+    }
+
+    func refreshIntegratedProxyStatus() async {
+        let connected = await LocalDeviceTunnel.readConnection(.proxy)
+        if !isBusy {
+            integratedProxyConnected = connected
+            if !connected { proxyInternetReachable = nil }
         }
     }
 }

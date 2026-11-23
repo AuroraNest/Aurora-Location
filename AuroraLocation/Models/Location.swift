@@ -71,6 +71,8 @@ enum AuroraLocationError: String, LocalizedError, Sendable {
     case locationSimulationFailed, clearSimulationFailed, storageFailed
     case outdoorNetworkActive, localTunnelFailed, localTunnelStopFailed
     case auroraVPNOpenFailed, auroraVPNCancelled, auroraVPNFailed, auroraVPNTimeout
+    case integratedProxyUnavailable, integratedProxyConfigurationMissing, integratedProxyURLInvalid, integratedProxySubscriptionFailed
+    case integratedProxyStartFailed
 
     var errorDescription: String? {
         switch self {
@@ -97,6 +99,11 @@ enum AuroraLocationError: String, LocalizedError, Sendable {
         case .auroraVPNCancelled: return "Aurora VPN 连接已取消, 尚未发送定位指令."
         case .auroraVPNFailed: return "Aurora VPN 未能准备连接. 请在 Aurora VPN 中检查节点配置和连接状态."
         case .auroraVPNTimeout: return "等待 Aurora VPN 连接超时, 尚未发送定位指令."
+        case .integratedProxyUnavailable: return "此安装包未启用内置代理."
+        case .integratedProxyConfigurationMissing: return "内置代理需要订阅. 请在连接设置里添加订阅, 或改用仅定位."
+        case .integratedProxyURLInvalid: return "请填写有效的 HTTPS 订阅链接."
+        case .integratedProxySubscriptionFailed: return "同步失败. 请检查网络和订阅链接, 并确认来源提供完整 Clash YAML."
+        case .integratedProxyStartFailed: return "内置代理未能连接. 可以在连接设置里检查订阅, 或改用仅定位."
         }
     }
 }

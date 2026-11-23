@@ -30,6 +30,11 @@ Aurora Location is derived in part from Locus. Apple device communication uses i
 
 SwiftUI, MapKit, Network, UIKit, Foundation, Security and SystemConfiguration are Apple platform frameworks used under the Apple SDK terms. Shadowrocket is an external prerequisite for the documented single-VPN path and is not redistributed. LocalDevVPN was an earlier research reference and is not required by that path or redistributed. pymobiledevice3 is a behavior reference, not a bundled dependency.
 
+## Optional Aurora VPN extension
+
+- Private integrated builds package the Packet Tunnel extension from [Aurora-VPN](https://github.com/AuroraNest/Aurora-VPN) at `59ab33c`, derived from [Hako Client](https://github.com/TokenPLS/Hako-Client) under GPL-3.0.
+- The sibling source checkout, its dependency lock and core build instructions, and [the integration build script](scripts/build-integrated-release.sh) describe the extension's source and build inputs. The script changes the extension identifier and runtime directory for the integrated build.
+
 ## Excluded projects
 
 No code from AGPL-3.0 t-location/StikDebug or non-commercial StikPair is included. See [RESEARCH.md](docs/RESEARCH.md) for the audit boundary.

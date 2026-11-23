@@ -7,8 +7,7 @@ struct SetupView: View {
     @ObservedObject private var pairing: PairingService
     @ObservedObject private var monitor: LocationMonitor
     @State private var copied = false
-    @State private var configCopied = false
-    @State private var exportError: String?
+    @State private var showingConnection = false
     @AppStorage(DiagnosticLog.enabledKey) private var detailedDiagnostics = DiagnosticLog.defaultEnabled
 
     init(state: AppState) {
@@ -20,19 +19,13 @@ struct SetupView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("定位连接方式") {
-                    Picker("连接方式", selection: $state.connectionMode) {
-                        Text("现有通道").tag(ConnectionMode.existing)
-                        Text("Aurora VPN").tag(ConnectionMode.auroraVPN)
+                Section {
+                    Button("连接与代理", systemImage: "network") { showingConnection = true }
+                    NavigationLink("设置蜂窝助手") { CellularShortcutSetupView(state: state) }
+                    Button("恢复真实定位", systemImage: "location.slash") {
+                        Task { await state.execute(.clear) }
                     }
-                    .disabled(state.isBusy || state.isSimulating || state.isOutdoorPrepared || pairing.isBusy)
-                    Text("Aurora VPN 模式由独立 App 建立连接, 本 App 仅发送定位指令. 结束定位后 VPN 仍保持连接.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("蜂窝修改") {
-                    NavigationLink("设置一键蜂窝修改") {
-                        CellularShortcutSetupView(state: state)
-                    }
+                    .disabled(state.isBusy || state.needsCellularRecovery || pairing.isBusy)
                 }
                 Section("连接状态") {
                     LabeledContent("最近操作", value: state.lastOperation)
@@ -62,35 +55,6 @@ struct SetupView: View {
                     }
                     Text("接收系统位置更新并显示目标偏差, 不保存或上传观测位置. 模拟定位结束后停止, 会增加耗电并显示定位指示. 强制退出或系统终止后不能继续保持.")
                         .font(.footnote).foregroundStyle(.secondary)
-                }
-
-                if state.connectionMode == .existing {
-                Section("Shadowrocket 本机连接") {
-                    Text("保持小火箭连接. 模拟定位期间保留连接和本机中继, 点恢复真实定位后关闭. App 在后台被系统挂起或终止时可能恢复真实位置.")
-                    Button(configCopied ? "已复制, 请切到小火箭导入" : "复制小火箭连接配置", systemImage: "doc.on.doc") {
-                        do {
-                            let config = try TunnelKeys.loadOrCreate().wireGuardConfiguration
-                            UIPasteboard.general.setItems([["public.utf8-plain-text": config]],
-                                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-                            configCopied = true
-                            exportError = nil
-                        } catch { exportError = "配置生成失败. 请解锁设备后重试." }
-                    }
-                    .disabled(pairing.isBusy || state.isBusy)
-                    if let exportError { Text(exportError).foregroundStyle(.red) }
-                    Button("复制本机分流模块", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.setItems([["public.utf8-plain-text": "#!name=Aurora Local\n#!desc=Local developer connection only\n[Rule]\nIP-CIDR,10.7.0.1/32,AuroraLocal,no-resolve\n"]],
-                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-                    }
-                    Text("仅用于本机小火箭, 剪贴板 2 分钟后过期. 配置含连接密钥, 不含 Apple 配对凭据, 不要上传到订阅或分享给他人.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                }
-
-                Section {
-                    NavigationLink("蜂窝连接实验", destination: PersonalVPNView(state: state))
-                } footer: {
-                    Text("原生 IKEv2 与小火箭共存的实验入口, 需要独立服务端. 尚未验证能解决蜂窝定位限制.")
                 }
 
                 Section {
@@ -127,12 +91,10 @@ struct SetupView: View {
 
                 Section("配对步骤") {
                     step(1, "点 '开始配对', 保持 Aurora Location 打开.")
-                    step(2, "打开系统 设置 > 隐私与安全性 > 开发者模式 > Pair with Host.")
+                    step(2, "打开系统 设置 > 隐私与安全 > 开发者模式, 在「其他设备」中查找 Aurora Location.")
                     step(3, "选择 Aurora Location, 输入设备锁屏密码.")
                     step(4, "在系统提示中输入这里显示的 6 位 PIN, 然后返回 App.")
-                    Text(state.connectionMode == .auroraVPN
-                         ? "请允许本地网络和通知权限并连接 Wi-Fi. PIN 通知会自动清理. 配对完成后连接 Aurora VPN, 再检测开发者服务."
-                         : "请允许本地网络和通知权限并连接 Wi-Fi. PIN 通知会自动清理. 配对完成后保持 Shadowrocket 连接, 再检测开发者服务.")
+                    Text("请连接 Wi-Fi 并允许本地网络和通知权限. 配对完成后返回 App, 点「重新检测」验证开发者连接.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -155,6 +117,15 @@ struct SetupView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("设置")
+            .sheet(isPresented: $showingConnection) { ConnectionSheet(state: state) }
+            .alert("发生错误", isPresented: Binding(
+                get: { !showingConnection && state.errorMessage != nil },
+                set: { if !$0 { state.errorMessage = nil } }
+            )) {
+                Button("好", role: .cancel) { state.errorMessage = nil }
+            } message: {
+                Text(state.errorMessage ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }

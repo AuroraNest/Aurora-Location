@@ -5,22 +5,33 @@ import UIKit
 
 struct RootView: View {
     @EnvironmentObject private var state: AppState
+    @State private var showingConnection = false
 
     var body: some View {
         TabView {
-            FixedLocationView()
-                .tabItem { Label("定点定位", systemImage: "location.fill") }
+            FixedLocationView(showingConnection: $showingConnection)
+                .tabItem { Label("定点", systemImage: "mappin.circle.fill") }
 
             WalkingView()
-                .tabItem { Label("模拟步行", systemImage: "figure.walk") }
+                .tabItem { Label("步行", systemImage: "figure.walk") }
+        }
+        .tint(Color(red: 0.32, green: 0.28, blue: 0.82))
+        .sheet(isPresented: $showingConnection) {
+            ConnectionSheet(state: state)
         }
         .sheet(isPresented: $state.showSetup) {
             SetupView(state: state)
         }
         .alert("发生错误", isPresented: Binding(
-            get: { state.errorMessage != nil },
+            get: { !showingConnection && !state.showSetup && state.errorMessage != nil },
             set: { if !$0 { state.errorMessage = nil } }
         )) {
+            if !state.isSimulating && (state.connectionMode == .existing || state.connectionMode == .integratedProxy) {
+                Button("换一种定位方式") {
+                    state.errorMessage = nil
+                    showingConnection = true
+                }
+            }
             Button("好", role: .cancel) { state.errorMessage = nil }
         } message: {
             Text(state.errorMessage ?? "")
@@ -30,6 +41,11 @@ struct RootView: View {
 
 struct FixedLocationView: View {
     @EnvironmentObject private var state: AppState
+    @Binding var showingConnection: Bool
+    @FocusState private var searchFocused: Bool
+    @State private var showingSavedPlaces = false
+    @State private var centerRequest = 0
+    @State private var locationUnavailable = false
 
     @State private var searchText = ""
     @State private var searchResults: [MKMapItem] = []
@@ -48,184 +64,12 @@ struct FixedLocationView: View {
     @AppStorage(CellularShortcut.installedKey) private var cellularInstalled = false
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    NativeMapView(selected: state.selected) { coordinate in
-                        select(coordinate)
-                    }
-                    .frame(minHeight: 280)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .accessibilityLabel("地图")
-                    .accessibilityHint("轻点或长按以选择位置. 也可以使用手工输入坐标.")
-                    .disabled(isActionBusy)
-                }
-
-                Section("搜索") {
-                    HStack {
-                        TextField("城市, 地址或地点", text: $searchText)
-                            .textInputAutocapitalization(.never)
-                            .submitLabel(.search)
-                            .onSubmit { search() }
-                            .onChange(of: searchText) { _, _ in cancelSearch() }
-                        if isSearching {
-                            ProgressView()
-                        }
-                    }
-                    .disabled(isActionBusy)
-
-                    if let searchError {
-                        ContentUnavailableView("未找到地点", systemImage: "magnifyingglass", description: Text(searchError))
-                    } else {
-                        ForEach(searchResults, id: \.self) { item in
-                            Button {
-                                let coordinate = Coordinate(
-                                    latitude: item.placemark.coordinate.latitude,
-                                    longitude: item.placemark.coordinate.longitude
-                                )
-                                select(coordinate, name: item.name)
-                                searchResults = []
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.name ?? "未命名地点")
-                                    if let address = item.placemark.title {
-                                        Text(address)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .accessibilityHint("选择此搜索结果")
-                            .disabled(isActionBusy)
-                        }
-                    }
-
-                    Button("手工输入坐标", systemImage: "number") {
-                        showingCoordinateEntry = true
-                    }
-                    .disabled(isActionBusy)
-                }
-
-                Section("选中位置") {
-                    LabeledContent("地点", value: state.selectedName.isEmpty ? "正在识别地址" : state.selectedName)
-                    LabeledContent("坐标", value: state.selected.label)
-
-                    Button("收藏此位置", systemImage: "star") {
-                        favoriteName = state.selectedName.isEmpty ? state.selected.label : state.selectedName
-                        showingFavoriteEntry = true
-                    }
-                    .disabled(isActionBusy)
-
-                    Button(state.connectionMode == .auroraVPN ? "连接 Aurora VPN 并定位" : "开启模拟定位", systemImage: "location.fill") {
-                        execute(.set(state.selected))
-                    }
-                    .disabled(isActionBusy || state.isWalkingSessionActive)
-
-                    Button(state.isOutdoorPrepared && state.connectionMode == .existing ? "继续蜂窝修改" : "蜂窝修改", systemImage: "antenna.radiowaves.left.and.right") {
-                        if state.isOutdoorPrepared && state.connectionMode == .existing {
-                            showingOutdoorHelp = true
-                        } else if cellularInstalled || state.isSimulating {
-                            Task { await state.startAutomaticOutdoor() }
-                        } else {
-                            showingCellularSetup = true
-                        }
-                    }
-                    .disabled(isActionBusy || state.isWalkingSessionActive)
-                    .alert("户外蜂窝修改", isPresented: $showingOutdoorHelp) {
-                        Button("取消", role: .cancel) {}
-                        Button(state.isOutdoorMode && state.isSimulating ? "修改到选中位置" : state.isOutdoorPrepared ? "已关闭蜂窝, 继续定位" : "蜂窝已开启, 连接本机 VPN") {
-                            Task {
-                                if state.isOutdoorPrepared || (state.isOutdoorMode && state.isSimulating) {
-                                    await state.executeOutdoor()
-                                } else {
-                                    await state.prepareOutdoor()
-                                }
-                            }
-                        }
-                    } message: {
-                        Text(state.isOutdoorMode && state.isSimulating
-                             ? "当前户外会话可直接换点, 保持小火箭关闭."
-                             : state.isOutdoorPrepared
-                             ? "本机 VPN 已连接. 现在关闭蜂窝, 保持 Wi-Fi 和小火箭关闭, 再继续定位.\n\n确认位置成功后可恢复蜂窝."
-                             : "先选好位置, 关闭 Wi-Fi 和小火箭, 保持蜂窝开启. 先连接本机 VPN, 首次请允许添加配置.\n\n连接后再关闭蜂窝, 回到此处继续定位. 完成并确认位置后可恢复蜂窝, 保持小火箭关闭.")
-                    }
-                    if state.isOutdoorPrepared && state.connectionMode == .existing {
-                        Text("本机 VPN 已准备, 尚未修改位置. 请关闭蜂窝, 再点继续蜂窝修改.")
-                            .font(.footnote)
-                        Button("取消准备", role: .cancel) {
-                            Task { await state.cancelOutdoorPreparation() }
-                        }
-                        .disabled(isActionBusy)
-                    }
-                    if state.isOutdoorMode && state.isSimulating {
-                        Text(state.connectionMode == .auroraVPN
-                             ? "户外会话已建立. 确认定位后可恢复蜂窝. 恢复真实定位后 Aurora VPN 仍保持连接."
-                             : "户外会话已建立. 确认定位后可恢复蜂窝, 保持小火箭关闭. 结束请点恢复真实定位.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if state.isWalkingSessionActive {
-                        Text("模拟步行进行中. 请切换到模拟步行页面暂停或结束.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    if state.needsCellularRecovery && !state.isBusy {
-                        Button("恢复蜂窝") {
-                            Task { await state.recoverCellular() }
-                        }
-                    }
-                }
-
-                Section("连接状态") {
-                    LabeledContent("最近操作", value: state.lastOperation)
-                    LabeledContent("Wi-Fi", value: state.wifiAvailable ? "接口有地址" : "未检测到地址")
-                    LabeledContent("开发者隧道", value: state.tunnelStatus)
-                    LabeledContent("配对", value: state.pairing.status)
-
-                    Button("重新检测", systemImage: "arrow.clockwise") {
-                        Task { await state.checkConnection() }
-                    }
-                    .disabled(isActionBusy)
-                }
-
-                savedPlacesSection(title: "收藏", places: state.favorites, delete: state.removeFavorite)
-                savedPlacesSection(title: "最近使用", places: state.recents, delete: state.removeRecent)
-
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Aurora Location")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("设置", systemImage: "gearshape") { state.showSetup = true }
-                }
-            }
-            .overlay {
-                if state.isBusy && !state.isWalkingSessionActive {
-                    VStack(spacing: 12) {
-                        ProgressView(state.automaticOutdoorStatus ?? "正在处理")
-                        if state.canCancelAutomaticOutdoor {
-                            Button("取消并恢复蜂窝") { Task { await state.cancelAutomaticOutdoor() } }
-                        } else if state.canCancelAuroraVPN {
-                            Button("取消连接") { state.cancelAuroraVPNConnection() }
-                        }
-                    }
-                        .padding()
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-            }
+        VStack(spacing: 0) {
+            header
+            mapArea
+            if !searchFocused { selectionCard }
         }
-        .safeAreaInset(edge: .bottom) {
-            Button("恢复真实定位", systemImage: "location.slash.fill", role: .destructive) {
-                execute(.clear)
-            }
-            .font(.headline)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .disabled(isActionBusy)
-            .accessibilityHint("此操作会请求停止当前模拟定位. 完成前系统定位状态未知.")
-            .background(.bar)
-        }
+        .background(Color(uiColor: .systemBackground))
         .task {
             state.refresh()
             reverseGeocode(state.selected)
@@ -239,12 +83,329 @@ struct FixedLocationView: View {
                 select(coordinate, name: name)
             }
         }
+        .sheet(isPresented: $showingSavedPlaces) {
+            NavigationStack {
+                List {
+                    savedPlacesSection(title: "收藏", places: state.favorites, delete: state.removeFavorite)
+                    savedPlacesSection(title: "最近使用", places: state.recents, delete: state.removeRecent)
+                }
+                .navigationTitle("收藏与最近")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showingSavedPlaces = false }
+                    }
+                }
+            }
+        }
+        .alert("无法读取当前位置", isPresented: $locationUnavailable) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请在系统设置允许 Aurora Location 使用位置, 或稍后再试.")
+        }
+        .alert("蜂窝定位", isPresented: $showingOutdoorHelp) {
+            Button("取消", role: .cancel) {}
+            Button("已关闭蜂窝, 继续定位") { Task { await state.executeOutdoor() } }
+        } message: {
+            Text("本机 VPN 已连接. 关闭蜂窝数据后继续. 定位指令完成后可重新开启蜂窝.")
+        }
         .alert("收藏位置", isPresented: $showingFavoriteEntry) {
             TextField("名称", text: $favoriteName)
             Button("取消", role: .cancel) {}
             Button("保存") {
                 state.addFavorite(name: favoriteName.trimmingCharacters(in: .whitespacesAndNewlines))
             }
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("Aurora Location")
+                    .font(.title2.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                iconButton("设置", icon: "gearshape") {
+                    searchFocused = false
+                    state.showSetup = true
+                }
+                .font(.title3)
+                .foregroundStyle(.primary)
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("搜索地点或坐标", text: $searchText,
+                          prompt: Text("搜索地点或坐标").foregroundStyle(.secondary))
+                    .focused($searchFocused)
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        searchFocused = false
+                        search()
+                    }
+                    .onChange(of: searchText) { _, _ in cancelSearch() }
+                    .disabled(isActionBusy)
+                if isSearching { ProgressView().controlSize(.small) }
+                if !searchText.isEmpty {
+                    iconButton("清空搜索", icon: "xmark.circle.fill") { searchText = "" }
+                        .foregroundStyle(.secondary)
+                }
+                iconButton("输入坐标", icon: "number") {
+                    searchFocused = false
+                    showingCoordinateEntry = true
+                }
+                .font(.body.weight(.semibold))
+                .disabled(isActionBusy)
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 12)
+            .frame(minHeight: 48)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 13))
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    private var mapArea: some View {
+        NativeMapView(selected: state.selected, applied: state.isSimulating ? state.appliedCoordinate : nil,
+                      centerRequest: centerRequest, onLocationUnavailable: { locationUnavailable = true }) {
+            guard !isActionBusy else { return }
+            searchFocused = false
+            cancelSearch()
+            select($0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) {
+            if !searchFocused && searchResults.isEmpty && searchError == nil {
+                Button {
+                    showingConnection = true
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: state.wifiAvailable ? "wifi" : "antenna.radiowaves.left.and.right")
+                        Text("\(state.wifiAvailable ? "Wi-Fi" : "无 Wi-Fi") · \(state.connectionMode.title)")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(.regularMaterial, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换定位方式, 当前: \(state.connectionMode.title)")
+                .accessibilityValue(state.wifiAvailable ? "Wi-Fi" : "无 Wi-Fi")
+                .padding(12)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if !searchFocused && searchResults.isEmpty && searchError == nil {
+                HStack {
+                    Button {
+                        showingSavedPlaces = true
+                    } label: {
+                        Text("收藏与最近")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .disabled(isActionBusy)
+                    Spacer()
+                    iconButton("回到当前位置", icon: "location") { centerRequest += 1 }
+                        .font(.title3)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .padding(12)
+                .padding(.bottom, 17)
+            }
+        }
+        .overlay(alignment: .top) { searchResultsPanel }
+    }
+
+    @ViewBuilder
+    private var searchResultsPanel: some View {
+        if let searchError {
+            HStack(alignment: .top) {
+                Text(searchError)
+                    .font(.subheadline)
+                Spacer()
+                iconButton("关闭搜索提示", icon: "xmark") { cancelSearch() }
+            }
+            .padding(.leading, 12)
+            .padding(8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .padding(12)
+        } else if !searchResults.isEmpty {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(searchResults, id: \.self) { item in
+                        Button {
+                            let coordinate = Coordinate(latitude: item.placemark.coordinate.latitude,
+                                                        longitude: item.placemark.coordinate.longitude)
+                            select(coordinate, name: item.name)
+                            searchFocused = false
+                            cancelSearch()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.name ?? "未命名地点")
+                                if let address = item.placemark.title {
+                                    Text(address).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .padding(8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isActionBusy)
+                        Divider()
+                    }
+                }
+            }
+            .frame(maxHeight: 245)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .padding(12)
+        }
+    }
+
+    private var selectionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if state.isSimulating || state.needsLocationRecovery { sessionRow }
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if state.isSimulating && state.appliedCoordinate != state.selected {
+                        Text("待应用")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(state.selectedName.isEmpty ? state.selected.label : state.selectedName)
+                        .font(.title3.weight(.bold))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(state.selected.label)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
+                let saved = state.favorites.contains { $0.coordinate == state.selected }
+                iconButton(saved ? "编辑收藏" : "收藏此位置", icon: saved ? "star.fill" : "star") {
+                    favoriteName = state.selectedName.isEmpty ? state.selected.label : state.selectedName
+                    showingFavoriteEntry = true
+                }
+                .font(.title3)
+                .disabled(isActionBusy)
+            }
+            if state.isBusy && !state.isWalkingSessionActive && !state.pairing.isBusy {
+                ProgressView(state.automaticOutdoorStatus ?? "正在处理")
+                    .font(.footnote)
+                if state.canCancelAutomaticOutdoor {
+                    Button("取消并恢复蜂窝") { Task { await state.cancelAutomaticOutdoor() } }
+                        .frame(minHeight: 44)
+                } else if state.canCancelAuroraVPN {
+                    Button("取消连接") { state.cancelAuroraVPNConnection() }
+                        .frame(minHeight: 44)
+                }
+            } else if state.isOutdoorPrepared {
+                Button("取消蜂窝准备") { Task { await state.cancelOutdoorPreparation() } }
+                    .frame(minHeight: 44)
+            } else if !state.isSimulating && !state.needsCellularRecovery && state.connectionMode == .existing {
+                Text("保持小火箭连接, 然后开始定位.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Button(action: primaryAction) {
+                Text(primaryTitle)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .foregroundStyle(.white)
+                    .background(.tint, in: RoundedRectangle(cornerRadius: 13))
+            }
+            .buttonStyle(.plain)
+            .disabled(isActionBusy || (state.isWalkingSessionActive && !state.needsCellularRecovery))
+            .opacity(isActionBusy || (state.isWalkingSessionActive && !state.needsCellularRecovery) ? 0.45 : 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background {
+            UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22)
+                .fill(Color(uiColor: .systemBackground))
+                .shadow(color: .black.opacity(0.08), radius: 9, y: -4)
+                .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    private var sessionRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                sessionStatus.fixedSize()
+                Spacer(minLength: 0)
+                restoreButton.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                sessionStatus
+                restoreButton
+            }
+        }
+    }
+
+    private var sessionStatus: some View {
+        Label(state.isWalkingSessionActive ? "步行会话进行中" :
+                (state.isSimulating ? "指令已完成" : "定位状态待确认"),
+              systemImage: state.isSimulating ? "checkmark.circle.fill" : "exclamationmark.circle")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+    }
+
+    private var restoreButton: some View {
+        Button {
+            execute(.clear)
+        } label: {
+            Text("恢复真实定位")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+                .background {
+                    RoundedRectangle(cornerRadius: 10).strokeBorder(.tint.opacity(0.35))
+                }
+                .contentShape(Rectangle())
+        }
+        .disabled(isActionBusy || state.needsCellularRecovery)
+    }
+
+    private func iconButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    private var primaryTitle: String {
+        if state.needsCellularRecovery && !state.isBusy { return "恢复蜂窝" }
+        if state.isOutdoorPrepared { return "继续蜂窝定位" }
+        if state.isWalkingSessionActive { return "步行会话进行中" }
+        if state.isSimulating { return state.appliedCoordinate == state.selected ? "重新应用位置" : "应用选中位置" }
+        return "开始模拟定位"
+    }
+
+    private func primaryAction() {
+        searchFocused = false
+        if state.needsCellularRecovery {
+            Task { await state.recoverCellular() }
+        } else if state.isOutdoorPrepared || (!state.isSimulating && !NetworkStatus.hasWiFiAddress &&
+                   state.connectionMode != .existing) {
+            startCellular()
+        } else {
+            execute(.set(state.selected))
         }
     }
 
@@ -260,6 +421,7 @@ struct FixedLocationView: View {
             ForEach(places) { place in
                 Button {
                     select(place.coordinate, name: place.name)
+                    showingSavedPlaces = false
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(place.name)
@@ -363,6 +525,16 @@ struct FixedLocationView: View {
     private func execute(_ command: LocationCommand) {
         Task { await state.execute(command) }
     }
+
+    private func startCellular() {
+        if state.isOutdoorPrepared && state.connectionMode == .existing {
+            showingOutdoorHelp = true
+        } else if cellularInstalled || state.isSimulating {
+            Task { await state.startAutomaticOutdoor() }
+        } else {
+            showingCellularSetup = true
+        }
+    }
 }
 
 struct CoordinateEntryView: View {
@@ -411,42 +583,150 @@ struct CoordinateEntryView: View {
 
 struct NativeMapView: UIViewRepresentable {
     let selected: Coordinate
+    var applied: Coordinate? = nil
+    var centerRequest = 0
+    var onLocationUnavailable: (() -> Void)? = nil
     let onSelect: (Coordinate) -> Void
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
-        map.showsCompass = true
-        map.showsUserLocation = false
+        map.delegate = context.coordinator
+        map.showsCompass = false
         map.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.didTap(_:))))
         let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.didLongPress(_:)))
         map.addGestureRecognizer(longPress)
-        context.coordinator.render(selected, on: map, animated: false)
+        context.coordinator.render(selected, applied: applied, on: map, animated: false)
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
-        context.coordinator.onSelect = onSelect
-        context.coordinator.render(selected, on: map, animated: true)
+        let coordinator = context.coordinator
+        coordinator.onSelect = onSelect
+        coordinator.onLocationUnavailable = onLocationUnavailable
+        coordinator.render(selected, applied: applied, on: map, animated: true)
+        coordinator.handleCenterRequest(centerRequest, on: map)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, MKMapViewDelegate, CLLocationManagerDelegate {
         var onSelect: (Coordinate) -> Void
-        private var rendered: Coordinate?
+        var onLocationUnavailable: (() -> Void)?
+        private var renderedSelection: Coordinate?
+        private var renderedApplied: Coordinate?
+        private var previousCenterRequest = 0
+        private weak var mapToCenter: MKMapView?
+        private lazy var locationManager: CLLocationManager = {
+            let manager = CLLocationManager()
+            manager.delegate = self
+            manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            return manager
+        }()
 
         init(onSelect: @escaping (Coordinate) -> Void) { self.onSelect = onSelect }
 
-        func render(_ coordinate: Coordinate, on map: MKMapView, animated: Bool) {
-            guard rendered != coordinate else { return }
-            rendered = coordinate
-            let location = CLLocationCoordinate2D(latitude: coordinate.latitude, longitude: coordinate.longitude)
-            map.removeAnnotations(map.annotations)
-            let annotation = MKPointAnnotation()
-            annotation.coordinate = location
-            annotation.title = "选中位置"
-            map.addAnnotation(annotation)
-            map.setRegion(MKCoordinateRegion(center: location, latitudinalMeters: 1_500, longitudinalMeters: 1_500), animated: animated)
+        func render(_ coordinate: Coordinate, applied: Coordinate?, on map: MKMapView, animated: Bool) {
+            guard renderedSelection != coordinate || renderedApplied != applied else { return }
+            let selectionChanged = renderedSelection != coordinate
+            renderedSelection = coordinate
+            renderedApplied = applied
+            let draft = applied != nil && applied != coordinate
+            map.removeAnnotations(map.annotations.compactMap { $0 as? LocationPin })
+            let target = LocationPin(coordinate, kind: draft ? .draft : (applied == nil ? .selected : .applied))
+            map.addAnnotation(target)
+            if let applied, draft {
+                let previous = LocationPin(applied, kind: .applied)
+                map.addAnnotation(previous)
+                if selectionChanged {
+                    let sourcePoint = MKMapPoint(previous.coordinate)
+                    let targetPoint = MKMapPoint(target.coordinate)
+                    let bounds = MKMapRect(x: sourcePoint.x, y: sourcePoint.y, width: 1, height: 1)
+                        .union(MKMapRect(x: targetPoint.x, y: targetPoint.y, width: 1, height: 1))
+                    if sourcePoint.distance(to: targetPoint) < 15_000 && bounds.width < MKMapRect.world.width / 2 {
+                        map.setVisibleMapRect(bounds, edgePadding: UIEdgeInsets(top: 92, left: 50, bottom: 86, right: 50),
+                                              animated: animated)
+                        return
+                    }
+                }
+            }
+            if selectionChanged && (!animated || !map.visibleMapRect.contains(MKMapPoint(target.coordinate))) {
+                map.setRegion(MKCoordinateRegion(center: target.coordinate,
+                                                latitudinalMeters: 1_500, longitudinalMeters: 1_500),
+                              animated: animated)
+            }
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            guard let pin = annotation as? LocationPin else { return nil }
+            let view = MKAnnotationView(annotation: pin, reuseIdentifier: nil)
+            let color = pin.kind == .draft ? UIColor.label : UIColor(red: 0.32, green: 0.28, blue: 0.82, alpha: 1)
+            let glyph = UIImage(systemName: pin.kind == .draft ? "mappin.circle" : "mappin.circle.fill")
+            let icon = UIImageView(image: glyph?.withTintColor(color, renderingMode: .alwaysOriginal))
+            icon.frame = CGRect(x: 0, y: 0, width: 34, height: 34)
+            icon.contentMode = .scaleAspectFit
+            icon.backgroundColor = .systemBackground
+            icon.layer.cornerRadius = 17
+            view.bounds = icon.bounds
+            view.centerOffset = CGPoint(x: 0, y: -13)
+            view.addSubview(icon)
+            if let title = pin.title {
+                let badge = UILabel()
+                badge.text = title
+                badge.font = .preferredFont(forTextStyle: .caption2)
+                badge.textColor = pin.kind == .draft ? .label : .white
+                badge.backgroundColor = pin.kind == .draft ? .systemBackground : color
+                badge.textAlignment = .center
+                badge.layer.cornerRadius = 7
+                badge.clipsToBounds = true
+                badge.sizeToFit()
+                badge.frame = CGRect(x: (34 - badge.bounds.width - 12) / 2, y: -badge.bounds.height - 9,
+                                     width: badge.bounds.width + 12, height: badge.bounds.height + 6)
+                view.addSubview(badge)
+            }
+            view.isAccessibilityElement = true
+            view.accessibilityLabel = pin.title ?? "选中位置"
+            view.displayPriority = .required
+            return view
+        }
+
+        func handleCenterRequest(_ request: Int, on map: MKMapView) {
+            guard previousCenterRequest != request else { return }
+            previousCenterRequest = request
+            mapToCenter = map
+            requestLocation()
+        }
+
+        private func requestLocation() {
+            switch locationManager.authorizationStatus {
+            case .notDetermined: locationManager.requestWhenInUseAuthorization()
+            case .authorizedWhenInUse, .authorizedAlways: locationManager.requestLocation()
+            case .denied, .restricted: finishCentering(at: nil)
+            @unknown default: finishCentering(at: nil)
+            }
+        }
+
+        func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+            if mapToCenter != nil && manager.authorizationStatus != .notDetermined {
+                requestLocation()
+            }
+        }
+
+        func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+            finishCentering(at: locations.last?.coordinate)
+        }
+
+        func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+            finishCentering(at: nil)
+        }
+
+        private func finishCentering(at location: CLLocationCoordinate2D?) {
+            guard let map = mapToCenter else { return }
+            mapToCenter = nil
+            if let location {
+                map.setCenter(location, animated: true)
+            } else {
+                Task { @MainActor in onLocationUnavailable?() }
+            }
         }
 
         @objc func didTap(_ recognizer: UITapGestureRecognizer) {
@@ -463,6 +743,26 @@ struct NativeMapView: UIViewRepresentable {
             let coordinate = Coordinate(latitude: location.latitude, longitude: location.longitude)
             guard coordinate.isValid else { return }
             onSelect(coordinate)
+        }
+    }
+
+    private final class LocationPin: NSObject, MKAnnotation {
+        enum Kind { case selected, applied, draft }
+
+        let coordinate: CLLocationCoordinate2D
+        let kind: Kind
+
+        init(_ coordinate: Coordinate, kind: Kind) {
+            self.coordinate = CLLocationCoordinate2D(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            self.kind = kind
+        }
+
+        var title: String? {
+            switch kind {
+            case .selected: return nil
+            case .applied: return "已应用"
+            case .draft: return "待应用"
+            }
         }
     }
 }
