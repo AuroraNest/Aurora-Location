@@ -75,7 +75,7 @@ PY
 set -- -configuration Release -sdk iphoneos -allowProvisioningUpdates
 xcodebuild -project "$output/source/apple/HakoClient/HakoClient.xcodeproj" -target HakoClientExtension "$@" \
     SYMROOT="$output/proxy-products" OBJROOT="$output/proxy-objects" \
-    MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION=5 build
+    MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION=6 build
 
 extension="$output/proxy-products/Release-iphoneos/HakoClientExtension.appex"
 framework="$output/proxy-products/Release-iphoneos/Hako.framework"
