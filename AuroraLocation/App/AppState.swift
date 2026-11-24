@@ -6,6 +6,8 @@ import Combine
 
 @MainActor
 final class AppState: ObservableObject {
+    static let fixedOffsetKey = "fixedLocationOffsetEnabled"
+
     @Published var selected = Coordinate.timesSquare
     @Published var selectedName = "Times Square"
     @Published var favorites: [SavedPlace] = []
@@ -13,6 +15,10 @@ final class AppState: ObservableObject {
     @Published var isBusy = false
     @Published var isSimulating = false
     @Published private(set) var appliedCoordinate: Coordinate?
+    @Published var fixedOffsetEnabled = UserDefaults.standard.bool(forKey: AppState.fixedOffsetKey) {
+        didSet { UserDefaults.standard.set(fixedOffsetEnabled, forKey: Self.fixedOffsetKey) }
+    }
+    var appliedSelection: Coordinate? { appliedCoordinate.map { fixedOffsetCenter ?? $0 } }
     @Published private(set) var needsLocationRecovery = UserDefaults.standard.bool(forKey: "needsLocationRecovery") {
         didSet { UserDefaults.standard.set(needsLocationRecovery, forKey: "needsLocationRecovery") }
     }
@@ -53,6 +59,7 @@ final class AppState: ObservableObject {
     private var storageLoaded = false
     private var pairingObservation: AnyCancellable?
     private var maintenanceTask: Task<Void, Never>?
+    private var fixedOffsetCenter: Coordinate?
     private var cellularRequest: CellularShortcut.Request?
     private var cellularTimeoutTask: Task<Void, Never>?
     private var automaticCoordinate: Coordinate?
@@ -101,13 +108,13 @@ final class AppState: ObservableObject {
         selectedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? coordinate.label
     }
 
-    func execute(_ command: LocationCommand) async {
+    func execute(_ command: LocationCommand, offsetFixedLocation: Bool = false) async {
         if case .set = command, isWalkingSessionActive {
             errorMessage = "请先在模拟步行页面结束当前路线, 再设置固定位置."
             return
         }
         if case .set = command, !isSimulating, !isBusy, !pairing.isBusy { isOutdoorMode = false }
-        await runCommand(command)
+        await runCommand(command, offsetFixedLocation: offsetFixedLocation)
     }
 
     var canCancelAutomaticOutdoor: Bool {
@@ -224,7 +231,7 @@ final class AppState: ObservableObject {
             }
             automaticOutdoorStatus = "正在修改定位"
             isBusy = false
-            await runCommand(.set(coordinate), outdoor: true)
+            await runCommand(.set(coordinate), outdoor: true, offsetFixedLocation: true)
             automaticFailure = errorMessage
             errorMessage = nil
             await requestCellular(.restore)
@@ -330,7 +337,7 @@ final class AppState: ObservableObject {
             report(.outdoorNetworkActive)
             return
         }
-        await runCommand(.set(selected), outdoor: true)
+        await runCommand(.set(selected), outdoor: true, offsetFixedLocation: true)
     }
 
     var isWalkingSessionActive: Bool {
@@ -362,11 +369,21 @@ final class AppState: ObservableObject {
         DiagnosticLog.event("walking.resumed")
     }
 
-    private func runCommand(_ command: LocationCommand, startingWalk: WalkingSession? = nil, outdoor: Bool = false) async {
+    private func runCommand(_ command: LocationCommand, startingWalk: WalkingSession? = nil,
+                            outdoor: Bool = false, offsetFixedLocation: Bool = false) async {
         guard !isBusy, !pairing.isBusy else { report(.busy); return }
         if case .set(let coordinate) = command, !coordinate.isValid {
             report(.invalidCoordinate)
             return
+        }
+        let engineCommand: LocationCommand
+        let offsetCenter: Coordinate?
+        if case .set(let coordinate) = command, offsetFixedLocation && fixedOffsetEnabled {
+            engineCommand = .set(coordinate.withRandomFixedOffset())
+            offsetCenter = coordinate
+        } else {
+            engineCommand = command
+            offsetCenter = nil
         }
         isBusy = true
         isOutdoorPrepared = false
@@ -382,14 +399,15 @@ final class AppState: ObservableObject {
             let path = try PairingStore.fileURL().path
             engineAttempted = true
             if case .set = command, !needsLocationRecovery { needsLocationRecovery = true }
-            try await LocationEngine.perform(command, pairingPath: path)
+            try await LocationEngine.perform(engineCommand, pairingPath: path)
             developerHandshake = true
             if DiagnosticLog.enabled {
                 let snapshot = await transportSnapshot()
                 DiagnosticLog.event("native.ok relay=\(snapshot)")
             }
             lastErrorCode = "none"
-            switch command {
+            fixedOffsetCenter = offsetCenter
+            switch engineCommand {
             case .set(let coordinate):
                 appliedCoordinate = coordinate
                 isSimulating = true
@@ -402,14 +420,15 @@ final class AppState: ObservableObject {
                 startMaintenance(coordinate, pairingPath: path)
                 developerStatus = "指令已完成, 会话已保留"
                 relayStatus = sessionRelayStatus
-                let name = selected == coordinate ? selectedName : coordinate.label
-                select(coordinate, name: name)
+                let center = offsetCenter ?? coordinate
+                let name = selected == center ? selectedName : center.label
+                select(center, name: name)
                 lastOperation = startingWalk == nil ? "最近操作: 已发送模拟定位指令" : "模拟步行中"
                 if isOutdoorMode {
                     lastOperation = "户外定位指令已发送, 确认位置后可恢复蜂窝"
                 }
                 var snapshot = PlacesSnapshot(favorites: favorites, recents: recents)
-                snapshot.record(SavedPlace(name: name, coordinate: coordinate))
+                snapshot.record(SavedPlace(name: name, coordinate: center))
                 savePlaces(snapshot)
             case .clear:
                 needsLocationRecovery = false

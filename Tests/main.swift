@@ -35,6 +35,16 @@ for invalid in [
 }
 assert(!Coordinate(latitude: .infinity, longitude: 0).isValid)
 assert(!Coordinate(latitude: 0, longitude: .nan).isValid)
+for center in [Coordinate.timesSquare, Coordinate(latitude: 0, longitude: 180),
+               Coordinate(latitude: 90, longitude: 0), Coordinate(latitude: -90, longitude: -180)] {
+    let origin = CLLocation(latitude: center.latitude, longitude: center.longitude)
+    for _ in 0..<512 {
+        let offset = center.withRandomFixedOffset()
+        assert(offset.isValid)
+        assert(origin.distance(from: CLLocation(latitude: offset.latitude, longitude: offset.longitude)) <= 5)
+    }
+}
+print("PASS: fixed-location offsets stay within 5 m, including at poles and the date line")
 let original = SavedPlace(name: "Times Square", coordinate: .timesSquare)
 let decoded = try JSONDecoder().decode(SavedPlace.self, from: JSONEncoder().encode(original))
 assert(decoded == original)

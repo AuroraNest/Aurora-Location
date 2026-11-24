@@ -276,7 +276,7 @@ struct FixedLocationView: View {
             if state.isSimulating || state.needsLocationRecovery { sessionRow }
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    if state.isSimulating && state.appliedCoordinate != state.selected {
+                    if state.isSimulating && state.appliedSelection != state.selected {
                         Text("待应用")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
@@ -316,6 +316,24 @@ struct FixedLocationView: View {
                 Text("保持小火箭连接, 然后开始定位.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            if !state.isWalkingSessionActive {
+                Toggle(isOn: $state.fixedOffsetEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("轻微坐标偏移").font(.subheadline.weight(.medium))
+                        Text("每次应用随机偏移 5 米以内, 本次保持固定")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(minHeight: 44)
+                .disabled(isActionBusy)
+
+                if let applied = state.appliedCoordinate, applied != state.appliedSelection {
+                    Text("实际定位: \(applied.label)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             Button(action: primaryAction) {
                 Text(primaryTitle)
@@ -393,7 +411,7 @@ struct FixedLocationView: View {
         if state.needsCellularRecovery && !state.isBusy { return "恢复蜂窝" }
         if state.isOutdoorPrepared { return "继续蜂窝定位" }
         if state.isWalkingSessionActive { return "步行会话进行中" }
-        if state.isSimulating { return state.appliedCoordinate == state.selected ? "重新应用位置" : "应用选中位置" }
+        if state.isSimulating { return state.appliedSelection == state.selected ? "重新应用位置" : "应用选中位置" }
         return "开始模拟定位"
     }
 
@@ -405,7 +423,7 @@ struct FixedLocationView: View {
                    state.connectionMode != .existing) {
             startCellular()
         } else {
-            execute(.set(state.selected))
+            Task { await state.execute(.set(state.selected), offsetFixedLocation: true) }
         }
     }
 

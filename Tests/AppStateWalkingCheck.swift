@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreLocation
 
 // In-memory boundaries let the actual AppState scheduler run without a phone or stored credentials.
 @MainActor final class PairingService: ObservableObject {
@@ -285,6 +286,45 @@ enum UIDevice {
         try await externalModeCheck()
         assert(ShadowrocketTunnel.snapshotCount == 0, "Disabled diagnostics must skip relay snapshots")
         print("PASS: diagnostics off skips relay snapshots across connection and location flows")
+        try await fixedOffsetCheck()
+    }
+
+    @MainActor static func fixedOffsetCheck() async throws {
+        let defaults = UserDefaults.standard
+        let savedSetting = defaults.object(forKey: AppState.fixedOffsetKey)
+        defaults.removeObject(forKey: AppState.fixedOffsetKey)
+        defer { defaults.set(savedSetting, forKey: AppState.fixedOffsetKey) }
+
+        let state = AppState()
+        state.connectionMode = .existing
+        let center = Coordinate.timesSquare
+        state.select(center, name: "Original pin")
+        assert(!state.fixedOffsetEnabled)
+        await state.execute(.set(center), offsetFixedLocation: true)
+        assert(LocationEngine.commands.last == .set(center))
+        state.fixedOffsetEnabled = true
+        assert(AppState().fixedOffsetEnabled)
+        let originalLocation = CLLocation(latitude: center.latitude, longitude: center.longitude)
+
+        await state.execute(.set(state.selected), offsetFixedLocation: true)
+        guard let first = state.appliedCoordinate else { preconditionFailure("Missing first offset") }
+        assert(first != center && state.appliedSelection == center)
+        assert(LocationEngine.commands.last == .set(first) && state.locationMonitor.target == first)
+        let maintenanceCount = LocationEngine.commands.count
+        try await eventually { !state.isBusy && LocationEngine.commands.count > maintenanceCount }
+        assert(LocationEngine.commands.last == .set(first))
+
+        await state.execute(.set(state.selected), offsetFixedLocation: true)
+        guard let second = state.appliedCoordinate else { preconditionFailure("Missing second offset") }
+        assert(second != first && second != center && state.appliedSelection == center)
+        for offset in [first, second] {
+            assert(originalLocation.distance(from: CLLocation(latitude: offset.latitude, longitude: offset.longitude)) <= 5)
+        }
+        assert(state.selected == center && state.selectedName == "Original pin")
+        assert(state.recents.first?.coordinate == center && state.recents.first?.name == "Original pin")
+        await state.execute(.clear)
+        assert(state.appliedSelection == nil)
+        print("PASS: fixed offset preserves the pin, rerolls from the original, and holds the applied point")
     }
 
     @MainActor static func integratedModesCheck() async {

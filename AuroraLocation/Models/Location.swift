@@ -22,6 +22,23 @@ struct Coordinate: Codable, Equatable, Sendable {
 
     var label: String { String(format: "%.5f, %.5f", latitude, longitude) }
     static let timesSquare = Coordinate(latitude: 40.7580, longitude: -73.9855)
+
+    func withRandomFixedOffset() -> Coordinate {
+        let radians = Double.pi / 180
+        let latitude = latitude * radians
+        let bearing = Double.random(in: 0..<(2 * .pi))
+        // Sample by area. A radius above the maximum WGS 84 curvature radius keeps the offset within 5 m.
+        let angle = 5 * sqrt(Double.random(in: 0..<1)) / 6_400_000
+        let north = sin(angle) * cos(bearing)
+        let east = sin(angle) * sin(bearing)
+        let horizontal = cos(latitude) * cos(angle) - sin(latitude) * north
+        let vertical = sin(latitude) * cos(angle) + cos(latitude) * north
+        let longitude = longitude + atan2(east, horizontal) / radians
+        return Coordinate(
+            latitude: atan2(vertical, hypot(horizontal, east)) / radians,
+            longitude: longitude.remainder(dividingBy: 360)
+        )
+    }
 }
 
 struct SavedPlace: Codable, Identifiable, Equatable, Sendable {
